@@ -1,233 +1,147 @@
-# zven-imagegen
+# Zven Imagegen
 
-Zven Imagegen 是这个 skill 的展示名。
-
-一个面向 Codex 的图像生成 skill，支持 `base_url + key` 和 `stream`
-流式传输，用来降低长连接超时断连的概率。
-
-它主要解决两件事：
-
-- 用独立的 `IMAGEGEN_OPENAI_API_KEY` / `IMAGEGEN_OPENAI_BASE_URL` 配置生图端点，
-  不污染 Codex 或项目里其它 OpenAI 配置。
-- 用流式 Images API 接收 partial image 事件，持续打印进度，降低长连接被
-  Cloudflare、反代、网关或空闲超时杀掉的概率。
-
-## 适合谁
-
-如果你是中文用户，并且通过中转、反代、自建网关、兼容 OpenAI 的服务商、
-Cloudflare 代理等方式使用 Codex，结果发现 Codex 的原生生图 skill 不能很好地
-吃到你的 `base_url + key`，这个 skill 就是给你准备的。
+在 Codex 或 Claude Code 里使用独立的 OpenAI Images API 密钥和端点。支持指定模型、生成、参考图编辑、流式预览和 JSONL 批量任务。可以直连 OpenAI，也可以使用兼容的代理或自建网关。
 
 ## 安装
 
-仓库发布到 GitHub 后，最简单的方式是直接让 Codex 安装：
+需要 Python 3.10+。只安装 [zven-imagegen](zven-imagegen/) 目录。用户级 Codex 安装可以使用下面的指令，安装的是远端分支里的版本。
 
 ```text
 $skill-installer install https://github.com/zvensmoluya/zven-imagegen/tree/main/zven-imagegen
 ```
 
-如果安装后 Codex 没有识别到，重启 Codex。
-
-手动安装时，把 `zven-imagegen` 文件夹复制到用户级 skill 目录：
+使用本地工作区版本时，在仓库根目录执行下面的 PowerShell 命令。只复制 Skill 本身，跳过托管虚拟环境和缓存。
 
 ```powershell
-New-Item -ItemType Directory -Force "$HOME\.agents\skills" | Out-Null
-Copy-Item -Recurse .\zven-imagegen "$HOME\.agents\skills\zven-imagegen"
+$target = "$HOME/.agents/skills/zven-imagegen"
+New-Item -ItemType Directory -Force -Path "$target/scripts" | Out-Null
+Copy-Item -LiteralPath ./zven-imagegen/SKILL.md -Destination $target
+Copy-Item -Path ./zven-imagegen/scripts/*.py, ./zven-imagegen/scripts/*.ps1 -Destination "$target/scripts"
+Copy-Item -Path ./zven-imagegen/agents, ./zven-imagegen/references -Destination $target -Recurse -Force
 ```
 
-如果只想让某个项目使用它，也可以复制到该项目的：
-
-```text
-.agents/skills/zven-imagegen
-```
-
-一些旧版本地 Codex 环境也会扫描 `$HOME\.codex\skills`。只有在你的 Codex
-确实使用这个目录时，才优先放那里。
-
-## 在 Claude Code 中使用
-
-这个 skill 的核心只是一个跨平台 Python 包装脚本，跟具体的 agent harness 无关，
-所以 Claude Code 也能直接使用。`SKILL.md` 的 frontmatter（`name` + `description`）
-正好就是 Claude Code Agent Skills 的格式，无需改写。
-
-把 `zven-imagegen` 文件夹复制到 Claude Code 的 skill 目录即可。
-
-个人级（所有项目可用）：
-
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-Copy-Item -Recurse .\zven-imagegen "$HOME\.claude\skills\zven-imagegen"
-```
+macOS / Linux 可以用以下命令安装。
 
 ```bash
-mkdir -p "$HOME/.claude/skills"
-cp -r ./zven-imagegen "$HOME/.claude/skills/zven-imagegen"
+target="$HOME/.agents/skills/zven-imagegen"
+mkdir -p "$target/scripts"
+cp ./zven-imagegen/SKILL.md "$target/"
+cp ./zven-imagegen/scripts/*.py ./zven-imagegen/scripts/*.ps1 "$target/scripts/"
+cp -R ./zven-imagegen/agents ./zven-imagegen/references "$target/"
 ```
 
-只给某个项目用（可随仓库提交、团队共享）：
-
-```text
-.claude/skills/zven-imagegen
-```
-
-安装后，在 Claude Code 里可以让模型触发 `zven-imagegen`，或直接用 Bash 调用包装脚本
-（注意路径前缀换成 `~/.claude/skills/`）：
-
-```bash
-python "$HOME/.claude/skills/zven-imagegen/scripts/invoke_imagegen.py" generate \
-  --prompt "A small leaf sticker, soft pastel illustration, no text" \
-  --size 1024x1024 \
-  --quality low \
-  --out output/imagegen/leaf.png
-```
-
-凭据解析对 Claude Code 完全一致：优先 `IMAGEGEN_OPENAI_API_KEY` /
-`IMAGEGEN_OPENAI_BASE_URL` 环境变量，其次是项目根目录的 `.agentonlyenv`、
-`.imagegen.env` 或 `.env.imagegen`。Codex 专属的 `auth.json` / `config.toml` 兜底
-在没有 Codex 的机器上会自动跳过，不影响使用，也不会报错。`agents/openai.yaml`
-是 Codex 专属清单，Claude Code 会忽略它，同样无害。
-
-## Python 环境
-
-脚本已经内置在 skill 里：
-
-```text
-zven-imagegen/scripts/imagegen_stream.py
-```
-
-普通项目里不需要、也不应该再放一份 `scripts/imagegen_stream.py`。Codex 使用这个
-skill 时默认调用跨平台的 `invoke_imagegen.py`，wrapper 会固定调用 skill 自己内置的
-helper。`invoke-imagegen.ps1` 只是 Windows PowerShell 兼容入口。
-
-wrapper 会在 skill 目录里创建一个托管 `.venv`，首次真实调用时自动安装
-`openai>=2.0.0`。只有在机器上找不到 Python 时，才需要设置 `IMAGEGEN_PYTHON`
-指向 Python 3.10+ 可执行文件。
+Claude Code 用户将目标目录改成 `~/.claude/skills/zven-imagegen`。项目级安装可用 `.agents/skills/zven-imagegen` 或 `.claude/skills/zven-imagegen`。部分旧版 Codex 使用 `~/.codex/skills`。新会话中检查 Skill 是否已加载。
 
 ## 配置
 
-推荐使用专门的生图环境变量：
-
-```powershell
-setx IMAGEGEN_OPENAI_BASE_URL "https://your-image-endpoint.example/v1"
-setx IMAGEGEN_OPENAI_API_KEY "your image API key"
-```
-
-也可以在项目根目录创建私有配置文件，文件名任选一个：
-
-```text
-.agentonlyenv
-.imagegen.env
-.env.imagegen
-```
-
-内容示例：
+在调用项目根目录创建一个私有配置文件。可以从 [.imagegen.env.example](.imagegen.env.example) 复制一份到 `.agentonlyenv`，使用官方接口时填入以下内容。
 
 ```dotenv
-IMAGEGEN_OPENAI_BASE_URL=https://your-image-endpoint.example/v1
+IMAGEGEN_OPENAI_BASE_URL=https://api.openai.com/v1
 IMAGEGEN_OPENAI_API_KEY=your-image-api-key
+# 可选，固定常用模型
+# IMAGEGEN_MODEL=sunburst
+# 仅在项目要求为 SVG 单独选择绘制模型时配置
+# IMAGEGEN_SVG_MODEL=gpt-6.3-astra
 ```
 
-这些文件已经在本仓库 `.gitignore` 里，真实 key 不要提交。
+- 同名进程环境变量优先。脚本从工作目录逐级向上查找，在每层依次检查 `.agentonlyenv`、`.imagegen.env`、`.env.imagegen`，只读取第一个找到的文件。
+- 指定专用配置时，密钥和端点需配齐。两项均未配置时，入口才尝试成对读取 Codex 的 `auth.json` 和 `config.toml`。仅在子进程中设置对应的 `OPENAI_*` 变量。不要在对话、日志或版本库里分享密钥。
+- 在其他项目使用时请自行忽略私有配置、生成文件和编辑状态。应用密钥的配额、权限及计费由所选服务决定。
 
-## 使用
+## 选择模型
 
-先 dry-run，确认路由、参数和输出路径：
+直接对 AI 说“用 zven-imagegen 快速出两张海报草稿”或“用 Sunburst 只改纸船颜色，构图不变”。[Skill 指令](zven-imagegen/SKILL.md) 让 AI 根据任务给出模型建议。脚本按明确的优先级决定实际模型，不分析提示词猜型号。
 
-```bash
-python "$HOME/.agents/skills/zven-imagegen/scripts/invoke_imagegen.py" generate \
-  --prompt "A small leaf sticker, soft pastel illustration, no text" \
-  --out output/imagegen/leaf.png \
-  --dry-run
-```
+| 优先级（从高到低） | 设置 | 用途 |
+| --- | --- | --- |
+| 1 | JSONL 行内 `model` | 单独指定某一条任务 |
+| 2 | `--model` | 本次手选，可用别名或服务商完整 ID |
+| 3 | 进程环境 `IMAGEGEN_MODEL` | 当前环境偏好 |
+| 4 | 私有配置 `IMAGEGEN_MODEL` | 项目默认偏好 |
+| 5 | `--prefer-model` | 让 AI 按用途建议，不覆盖配置 |
+| 6 | `sunburst` | 内置默认，完整 ID 为 `gpt-image-2.6-sunburst` |
 
-流式生成：
+`flare` 对应 `gpt-image-2.6-flare`，适合草稿和快速迭代。Sunburst 适合复杂排版、细节和局部编辑。自定义 ID 原样传递，适用于只提供特定型号的网关。选择失败时不会自动换模型。
 
-```bash
-python "$HOME/.agents/skills/zven-imagegen/scripts/invoke_imagegen.py" generate \
-  --prompt "A small leaf sticker, soft pastel illustration, no text" \
-  --size 1024x1024 \
-  --quality low \
-  --partial-images 1 \
-  --out output/imagegen/leaf.png
-```
-
-编辑图片：
-
-```bash
-python "$HOME/.agents/skills/zven-imagegen/scripts/invoke_imagegen.py" edit \
-  --image input.png \
-  --prompt "Change only the background to a clean white studio backdrop" \
-  --out output/imagegen/edited.png
-```
-
-调试 skill 本身时，也可以直接跑内置 helper：
+以下是仓库内的 PowerShell 示例，已安装时把 `$ig` 替换为对应目录下的入口路径。
 
 ```powershell
-python .\zven-imagegen\scripts\imagegen_stream.py generate `
-  --prompt "A simple blue app icon, no text" `
-  --out output\imagegen\icon.png
+$ig = "./zven-imagegen/scripts/invoke_imagegen.py"
+python $ig models
+python $ig models --remote
+python $ig generate --prefer-model flare --prompt "一只蓝色纸船漂在水面上" --quality low --out output/imagegen/boat.png --dry-run
 ```
 
-## Codex 会怎么用
+`models` 离线显示别名、默认模型和来源。`models --remote` 联网查询端点的模型列表，不生成图片。列表中出现某个型号并不能保证项目拥有该型号的全部功能。`--dry-run` 验证请求和输出计划，无需密钥或 SDK，不调用服务。移除该参数才实际生图。
 
-安装后，Codex 会读取 `zven-imagegen/SKILL.md` 的 frontmatter 和正文。当用户要求
-生成或编辑图片，并且场景涉及自定义 `base_url`、中转、Cloudflare、独立生图 key、
-`IMAGEGEN_*` 配置或需要流式防断连时，Codex 就应该触发这个 skill。
+## 生成和编辑
 
-`invoke_imagegen.py` 会转发所有参数，并按顺序选择：
+```powershell
+python $ig generate --model flare --prompt "水彩画，蓝色折纸船漂在睡莲池中" --size 1024x1024 --quality medium --partial-images 1 --preview-dir tmp/imagegen/preview --downscale-max-dim 480 --out output/imagegen/boat.png
+python $ig edit --model sunburst --image output/imagegen/boat.png --prompt "只把纸船和它的倒影改为朱红色" --constraints "保留构图、水彩笔触、纸船折痕及花朵位置" --complexity low --out output/imagegen/boat-red.png
+```
 
-1. 本 skill 内置的 `scripts/imagegen_stream.py`
+- `--quality` 控制渲染质量，默认 `medium`。2.5 和 2.6 还支持 `xhigh`、`max`。2.6 的 `--complexity low|medium|high` 独立控制规划复杂度。简单改色可尝试 `low`，复杂关系和密集文字可尝试 `high`。
+- `--prompt-file` 接受 UTF-8 文件。可补充 `--text`、`--style`、`--composition`、`--constraints` 等字段。`--no-augment` 只发送主提示词。详见[提示词示例](zven-imagegen/references/prompting.md)。
+- 多次传入 `--image` 可以组合参考图，第一张作为编辑目标。`--markup` 接收与首图方向校正后尺寸一致的透明 PNG 标注层。`--mask` 指定蒙版。两者互斥。
+- 输出默认在 `output/imagegen/output.png`。已有文件会在调用 API 前拦截，显式 `--force` 才允许替换。编辑始终另存。`--downscale-max-dim` 同时保存 `-web` 副本，原图保留。
+- 透明背景使用 `--background transparent` 和 PNG 或 WebP。`--n` 生成同一提示词的不同版本。
 
-它不会自动发现当前项目里的 `scripts/imagegen_stream.py`，也不会回退到系统
-`imagegen` skill。普通用户只要安装 skill，不需要再把脚本复制到自己的项目里。
-生成和编辑默认都是流式；只有端点明确不支持 stream 时才加 `--no-stream`。
-如果某些兼容端点接受 `stream=true`，但实际上返回的是完整 `application/json`
-而不是 SSE，helper 会直接从这次响应里提取最终图片，不会因为“空流”再重复发一遍请求。
+### 多轮编辑
 
-`invoke-imagegen.ps1` 只是在 Windows 上调用 `invoke_imagegen.py` 的兼容 shim。
+需要端点支持返回加密编辑状态。显式使用 `--save-state` 时，会在图片旁保存私有的 `.state.json` 文件。状态绑定原图字节和端点。继续编辑时使用同一组织、项目和地区，按原样保留图片和状态文件。状态缺失时需从图片开始新一轮。
 
-## 凭据优先级
+```powershell
+python $ig generate --model flare --prompt "一只蓝色折纸鹤" --background transparent --save-state --out output/imagegen/crane.png
+python $ig edit --model flare --image output/imagegen/crane.png --continue-edit --save-state --prompt "只改成金色，保留角度和折痕" --background transparent --out output/imagegen/gold.png
+```
 
-wrapper 会按顺序读取：
+状态模式单次只输出一张 PNG、JPEG 或 WebP，最多两张输入，不使用流式、标注或蒙版。查看[官方多轮编辑说明](https://developers.openai.com/api/docs/guides/image-generation#continue-an-edit-with-zero-data-retention)。
 
-1. `IMAGEGEN_OPENAI_API_KEY`
-2. `IMAGEGEN_OPENAI_BASE_URL`
-3. 项目里的 `.agentonlyenv`、`.imagegen.env` 或 `.env.imagegen`
-4. Codex `auth.json` 里的 API key
-5. Codex `config.toml` 里的 base URL
+### SVG 和动画 GIF
 
-Python helper 自身只主动读取 `IMAGEGEN_*` 和项目私有 env 文件；wrapper 会在子进程里
-把这些值映射成 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。
+```powershell
+python $ig generate --prompt "A simple origami boat icon in three blue polygons" --output-format svg --model sunburst --svg-model gpt-6.3-astra --out output/imagegen/icon.svg
+python $ig generate --prompt "A tiny paper boat bobbing on two ripples in a seamless loop" --output-format gif --model flare --frame-count 4 --frame-duration-ms 200 --out output/imagegen/loop.gif
+```
 
-## 流式兼容说明
+两种格式均关闭流式和压缩参数，要求端点开放对应能力。SVG 只生成一张，编辑输入使用 PNG、JPEG 或 WebP。上例适用于启用了 SVG 绘制模型选择的项目，其他项目请省略 `--svg-model`。绘制模型会有单独的用量。GIF 支持 2–16 帧、每帧 20–2000 毫秒，建议从自动尺寸开始。详见[官方图像指南](https://developers.openai.com/api/docs/guides/image-generation#gpt-image-26)。
 
-有些 OpenAI 兼容上游的 Images API 流式语义并不严格一致，常见情况包括：
+## 并发批处理与续跑
 
-- 只返回 partial image，不发送 completed 事件
-- `stream=true` 但响应头和响应体仍然是完整 JSON，而不是 `text/event-stream`
-- 流中途被代理、网关或网络抖动打断
+将每个不同的画面写成一条 JSONL 记录，保存为 UTF-8 的 `tmp/imagegen/jobs.jsonl`。
 
-当前 helper 的处理策略是：
+```jsonl
+{"prompt":"蓝色折纸船，俯视","model":"flare","out":"output/imagegen/fleet/a.png"}
+{"prompt":"红色折纸船，平视","model":"sunburst","out":"output/imagegen/fleet/b.png","complexity":"low"}
+```
 
-- 遇到非 SSE 的 JSON 响应时，直接从同一次响应里提取最终图片，避免重复请求
-- 正常结束但没有 completed 事件时，把最后一个可用 partial 当作 candidate
-- 如果流中断、candidate 缺失或图片字节无效，再自动回退一次非流式请求
+```powershell
+python $ig generate-batch --input tmp/imagegen/jobs.jsonl --style "清透水彩，留白纸纹" --jobs 2 --resume --dry-run
+```
+
+- `--jobs` 或 `--concurrency` 可设 1–8，默认 1。先预检整批参数、重名和目标路径，再调接口。未指定 `out` 时，在 `--out-dir` 或默认输出目录按序号命名。批量预演按顺序输出 JSONL。
+- `--resume` 只跳过所有预期文件均存在且通过格式检查的任务，已有残缺文件时停止。它不会对比旧提示词和模型，改参数时请另选路径。`--force` 与续跑互斥。
+- `--fail-fast` 在任务失败后停止安排新任务，已经发出的请求仍会完成。其余情况下继续处理并以非零退出码报告失败。
+
+## 流式兼容与依赖
+
+静态位图默认流式，`--partial-images` 范围 0–3。指定 `--preview-dir` 后单独保存有效预览。接受 SSE、仅返回 partial 的正常结束流和直接返回 JSON 的兼容端点。流中断、缺图或返回损坏数据时，最多额外请求一次非流式结果，可能产生第二次费用。`--no-retry` 禁用回退，`--no-stream` 则从第一步起就不用流式。SDK 自身的请求重试已关闭。
+
+入口只运行随 Skill 安装的脚本。真实请求自动创建 Skill 内的 `.venv`，检查 `openai>=2.40.0`。标注和缩略副本按需使用 `Pillow>=10.4.0`。只有需要指定引导解释器时才设置 `IMAGEGEN_PYTHON`。Windows 还可用 `invoke-imagegen.ps1`。更多选项见 [CLI 手册](zven-imagegen/references/cli.md)。
 
 ## 开发与验证
 
 ```powershell
-python .\zven-imagegen\scripts\invoke_imagegen.py generate --prompt "test" --dry-run
-powershell -ExecutionPolicy Bypass -File .\zven-imagegen\scripts\invoke-imagegen.ps1 generate --prompt "test" --dry-run
-python -m py_compile .\zven-imagegen\scripts\imagegen_stream.py
-python -m pytest
+python -m pytest -q
+python -m compileall -q zven-imagegen/scripts
+python ./zven-imagegen/scripts/invoke_imagegen.py generate --prompt "test" --dry-run
+powershell -ExecutionPolicy Bypass -File ./zven-imagegen/scripts/invoke-imagegen.ps1 models
 ```
 
-如果本机有 Codex 的 skill-creator，可以校验 skill 元数据：
-
-```powershell
-python "$HOME\.codex\skills\.system\skill-creator\scripts\quick_validate.py" .\zven-imagegen
-```
+基础测试需要 pytest 8+。要覆盖真实 SDK 的流式和非流式解析，请在测试环境中同时安装 `openai>=2.40.0` 和 `Pillow>=10.4.0`。这两项测试会模拟网络传输，缺少依赖时跳过。如已安装 Codex Skill Creator，可用它的 `scripts/quick_validate.py` 检查 `zven-imagegen/` 元数据。真实生图会计费，开发测试默认离线。
 
 ## 许可证
 
-本仓库采用 MIT License，详见 [LICENSE](LICENSE)。
+[MIT License](LICENSE)

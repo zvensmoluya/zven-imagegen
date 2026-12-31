@@ -13,21 +13,28 @@ import binascii
 import json
 import os
 import re
-import struct
 import sys
 import time
 import urllib.request
-import zlib
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple
+from tempfile import NamedTemporaryFile
+from typing import Any, Callable, Iterable, NamedTuple
+
+from imagegen_batch import run_batch
+from imagegen_cli import MODEL_ALIASES, SVG_EFFORTS, api_error_hint, build_parser, read_prompt, select_model
+from imagegen_formats import (
+    image_validation_error,
+    normalize_output_format,
+    output_extension,
+    validate_format_args,
+)
+from imagegen_state import load_state, save_state, state_path
+from invoke_imagegen import find_project_env_file as find_env_file, normalize_base_url, parse_dotenv
 
 
-DEFAULT_MODEL = "gpt-image-2"
-DEFAULT_SIZE = "auto"
-DEFAULT_QUALITY = "medium"
 DEFAULT_OUTPUT_FORMAT = "png"
-DEFAULT_OUTPUT_PATH = "output/imagegen/output.png"
-ENV_FILES = (".agentonlyenv", ".imagegen.env", ".env.imagegen")
 IMAGE_FIELDS = ("b64_json", "partial_image_b64", "image_b64")
 OUTPUT_INDEX_FIELDS = ("image_index", "output_index", "index")
 DATA_URI_RE = re.compile(r"^data:[^,]+;base64,", re.IGNORECASE)
@@ -61,51 +68,6 @@ def import_openai():
     return OpenAI
 
 
-def find_env_file(start: Path) -> Path | None:
-    directory = start.resolve()
-    if directory.is_file():
-        directory = directory.parent
-
-    while True:
-        for name in ENV_FILES:
-            candidate = directory / name
-            if candidate.exists():
-                return candidate
-        if directory.parent == directory:
-            return None
-        directory = directory.parent
-
-
-def parse_dotenv(path: Path | None) -> dict[str, str]:
-    if path is None or not path.exists():
-        return {}
-
-    values: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
-        if not match:
-            continue
-        key, value = match.group(1), match.group(2).strip()
-        if (value.startswith('"') and value.endswith('"')) or (
-            value.startswith("'") and value.endswith("'")
-        ):
-            value = value[1:-1]
-        values[key] = value
-    return values
-
-
-def normalize_base_url(value: str | None) -> str | None:
-    if not value:
-        return None
-    trimmed = value.strip().rstrip("/")
-    if trimmed.endswith("/v1"):
-        return trimmed
-    return f"{trimmed}/v1"
-
-
 def resolve_imagegen_config() -> tuple[str, str | None, Path | None]:
     env_file = find_env_file(Path.cwd())
     file_values = parse_dotenv(env_file)
@@ -117,46 +79,10 @@ def resolve_imagegen_config() -> tuple[str, str | None, Path | None]:
         "IMAGEGEN_OPENAI_BASE_URL"
     )
 
-    if not api_key:
-        die(
-            "No image API key found. Set IMAGEGEN_OPENAI_API_KEY or add "
-            ".agentonlyenv, .imagegen.env, or .env.imagegen."
-        )
+    if not api_key or not normalize_base_url(base_url):
+        die("Set both IMAGEGEN_OPENAI_API_KEY and IMAGEGEN_OPENAI_BASE_URL.")
 
     return api_key, normalize_base_url(base_url), env_file
-
-
-def read_prompt(args: argparse.Namespace) -> str:
-    if args.prompt and args.prompt_file:
-        die("Use --prompt or --prompt-file, not both.")
-    if args.prompt_file:
-        path = Path(args.prompt_file)
-        if not path.exists():
-            die(f"Prompt file not found: {path}")
-        prompt = path.read_text(encoding="utf-8").strip()
-    elif args.prompt:
-        prompt = args.prompt.strip()
-    else:
-        die("Missing prompt. Use --prompt or --prompt-file.")
-
-    if not prompt:
-        die("Prompt is empty.")
-    return prompt
-
-
-def normalize_output_format(fmt: str | None) -> str:
-    if not fmt:
-        return DEFAULT_OUTPUT_FORMAT
-    value = fmt.lower()
-    if value == "jpg":
-        value = "jpeg"
-    if value not in {"png", "jpeg", "webp"}:
-        die("--output-format must be png, jpeg, jpg, or webp.")
-    return value
-
-
-def output_extension(output_format: str) -> str:
-    return ".jpg" if output_format == "jpeg" else f".{output_format}"
 
 
 def slugify(value: str, fallback: str = "image") -> str:
@@ -165,10 +91,7 @@ def slugify(value: str, fallback: str = "image") -> str:
 
 
 def with_format_suffix(path: Path, output_format: str) -> Path:
-    suffix = output_extension(output_format)
-    if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-        return path.with_suffix(suffix)
-    return path.with_suffix(suffix)
+    return path.with_suffix(output_extension(output_format))
 
 
 def build_output_paths(
@@ -211,58 +134,18 @@ def align_output_paths(paths: list[Path], count: int) -> list[Path]:
     ]
 
 
-def png_validation_error(data: bytes) -> str | None:
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "missing PNG signature"
-
-    pos = 8
-    seen_ihdr = False
-    seen_idat = False
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos : pos + 4])[0]
-        chunk_type = data[pos + 4 : pos + 8]
-        chunk_start = pos + 8
-        chunk_end = chunk_start + length
-        crc_end = chunk_end + 4
-        if crc_end > len(data):
-            return f"truncated PNG chunk {chunk_type.decode('latin1', errors='replace')}"
-
-        expected_crc = struct.unpack(">I", data[chunk_end:crc_end])[0]
-        actual_crc = zlib.crc32(chunk_type + data[chunk_start:chunk_end]) & 0xFFFFFFFF
-        if expected_crc != actual_crc:
-            return f"bad PNG CRC in chunk {chunk_type.decode('latin1', errors='replace')}"
-
-        if chunk_type == b"IHDR":
-            if seen_ihdr or pos != 8:
-                return "invalid PNG IHDR position"
-            seen_ihdr = True
-        elif chunk_type == b"IDAT":
-            seen_idat = True
-        elif chunk_type == b"IEND":
-            if not seen_ihdr or not seen_idat:
-                return "PNG ended before image data"
-            if crc_end != len(data):
-                return "trailing bytes after PNG IEND"
-            return None
-
-        pos = crc_end
-
-    return "missing PNG IEND"
+def check_outputs(paths: list[Path], force: bool) -> None:
+    for path in paths:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Output must be a regular file: {path}")
+        if path.exists() and not force:
+            raise ValueError(f"Refusing to overwrite {path}. Choose another name or use --force.")
+        if any(p.exists() and not p.is_dir() for p in path.parents):
+            raise ValueError(f"Output parent is not a directory: {path}")
 
 
-def image_validation_error(data: bytes, output_format: str) -> str | None:
-    fmt = normalize_output_format(output_format)
-    if fmt == "png":
-        return png_validation_error(data)
-    if fmt == "jpeg":
-        if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
-            return "invalid JPEG markers"
-        return None
-    if fmt == "webp":
-        if not (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
-            return "invalid WebP signature"
-        return None
-    return None
+def validate_file(path: Path, fmt: str) -> bool:
+    return image_validation_error(path.read_bytes(), fmt) is None
 
 
 def normalize_image_payload(value: str) -> str:
@@ -281,7 +164,7 @@ def decode_image(b64_json: str, output_format: str) -> bytes:
 
     try:
         data = base64.b64decode(normalize_image_payload(b64_json), validate=True)
-    except binascii.Error as exc:
+    except (ValueError, binascii.Error) as exc:
         die(f"Invalid base64 image data: {exc}")
 
     error = image_validation_error(data, output_format)
@@ -295,14 +178,31 @@ def images_are_valid(images: Iterable[str], output_format: str) -> bool:
     for image in images:
         seen = True
         if HTTP_URL_RE.match(image.strip()):
-            return True
+            continue  # Download only once, when writing the result.
         try:
             data = base64.b64decode(normalize_image_payload(image), validate=True)
-        except binascii.Error:
+        except (ValueError, binascii.Error):
             return False
         if image_validation_error(data, output_format):
             return False
     return seen
+
+
+def save_file(path: Path, data: bytes, force: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not force:
+        with path.open("xb") as target:
+            target.write(data)
+    else:
+        target = NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(target.name)
+        try:
+            with target:
+                target.write(data)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    print(f"Wrote {path}", file=sys.stderr)
 
 
 def write_images(
@@ -311,31 +211,25 @@ def write_images(
     *,
     force: bool,
     output_format: str = DEFAULT_OUTPUT_FORMAT,
+    downscale: int | None = None,
+    copies: list[Path] | None = None,
 ) -> None:
     encoded_images = list(images)
     paths = align_output_paths(paths, len(encoded_images))
+    check_outputs(paths + (copies or []), force)
+    # Decode the complete set first so one bad candidate cannot corrupt a good file.
+    decoded = [decode_image(image, output_format) for image in encoded_images]
+    if downscale and copies:
+        from PIL import Image
 
-    for b64_json, path in zip(encoded_images, paths):
-        if path.exists() and not force:
-            die(f"Refusing to overwrite existing file: {path}. Use --force.")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(decode_image(b64_json, output_format))
-        print(f"Wrote {path}", file=sys.stderr)
-
-
-def common_payload(args: argparse.Namespace, prompt: str) -> dict[str, Any]:
-    payload = {
-        "model": args.model,
-        "prompt": prompt,
-        "n": args.n,
-        "size": args.size,
-        "quality": args.quality,
-        "background": args.background,
-        "output_format": args.output_format,
-        "output_compression": args.output_compression,
-        "moderation": args.moderation,
-    }
-    return {key: value for key, value in payload.items() if value is not None}
+        for data in decoded[:]:
+            with Image.open(BytesIO(data)) as source:
+                source.thumbnail((downscale, downscale), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                source.save(buf, format=output_format.upper())
+                decoded.append(buf.getvalue())
+    for path, data in zip(paths + (copies or []), decoded, strict=True):
+        save_file(path, data, force)
 
 
 def event_type(event: Any) -> str:
@@ -450,7 +344,7 @@ def close_stream(stream: Any) -> None:
 
 def direct_response_images(stream: Any, *, label: str, output_format: str) -> list[str] | None:
     response = getattr(stream, "response", None)
-    content_type = response_content_type(response).lower()
+    content_type = response_content_type(response).split(";", 1)[0].lower()
     if not response or not content_type or "text/event-stream" in content_type:
         return None
 
@@ -464,19 +358,24 @@ def direct_response_images(stream: Any, *, label: str, output_format: str) -> li
         return []
     try:
         payload = json.loads(body)
-    except json.JSONDecodeError:
-        warn(
-            f"{label} provider returned a non-SSE response that was not valid JSON; "
-            "falling back to a non-stream retry."
-        )
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        warn(f"{label} provider returned a non-SSE response that was not valid JSON.")
         return []
+    if isinstance(payload, dict) and payload.get("error"):
+        raise ValueError("Provider returned an error response. No automatic retry.")
     return response_images(payload, output_format)
 
 
-def consume_stream_outcome(stream: Iterable[Any], *, label: str) -> StreamOutcome:
+Preview = Callable[[int, int, str], None]
+
+
+def consume_stream_outcome(
+    stream: Iterable[Any], *, label: str, preview: Preview | None = None
+) -> StreamOutcome:
     images: list[str] = []
     partial_images: list[str] = []
     partial_images_by_output: dict[int, str] = {}
+    sequence = 0
     saw_events = False
     completed = False
     error: Exception | None = None
@@ -484,6 +383,8 @@ def consume_stream_outcome(stream: Iterable[Any], *, label: str) -> StreamOutcom
         for event in stream:
             saw_events = True
             kind = event_type(event)
+            if kind == "error" or kind.endswith((".error", ".failed")) or event_value(event, "error"):
+                die("Provider reported an image error. No automatic retry.")
             event_images = collect_b64_images(event)
             is_partial = kind.endswith(".partial_image") or (
                 bool(event_images) and not kind.endswith(".completed")
@@ -491,8 +392,12 @@ def consume_stream_outcome(stream: Iterable[Any], *, label: str) -> StreamOutcom
             if is_partial:
                 partial_index = event_value(event, "partial_image_index", "?")
                 output_index = event_output_index(event)
+                if preview:
+                    for offset, partial in enumerate(event_images):
+                        preview((output_index or 0) + offset, sequence, partial)
+                    sequence += 1
                 if output_index is None:
-                    partial_images.extend(event_images)
+                    partial_images = event_images[-1:] or partial_images
                 else:
                     for offset, partial in enumerate(event_images):
                         partial_images_by_output[output_index + offset] = partial
@@ -510,8 +415,10 @@ def consume_stream_outcome(stream: Iterable[Any], *, label: str) -> StreamOutcom
             elif kind:
                 print(f"{label} event {kind}", file=sys.stderr, flush=True)
     except Exception as exc:
+        if getattr(exc, "status_code", None) or type(exc).__name__ == "APIError":
+            raise
         error = exc
-        warn(f"{label} stream interrupted: {exc.__class__.__name__}: {exc}")
+        warn(f"{label} stream interrupted ({type(exc).__name__}).")
     if not images:
         if partial_images_by_output:
             images = [
@@ -546,7 +453,9 @@ def consume_stream(stream: Iterable[Any], *, label: str) -> list[str]:
     return consume_stream_outcome(stream, label=label).images
 
 
-def read_stream_outcome(stream: Any, *, label: str, output_format: str) -> StreamOutcome:
+def read_stream_outcome(
+    stream: Any, *, label: str, output_format: str, preview: Preview | None = None
+) -> StreamOutcome:
     try:
         images = direct_response_images(stream, label=label, output_format=output_format)
         if images is not None:
@@ -557,7 +466,7 @@ def read_stream_outcome(stream: Any, *, label: str, output_format: str) -> Strea
                 error=None,
                 used_direct_response=True,
             )
-        return consume_stream_outcome(stream, label=label)
+        return consume_stream_outcome(stream, label=label, preview=preview)
     finally:
         close_stream(stream)
 
@@ -605,315 +514,269 @@ def response_images(result: Any, output_format: str) -> list[str]:
     return images
 
 
-def retry_generate_without_stream(
-    client: Any, payload: dict[str, Any], output_format: str
-) -> list[str]:
-    print("Retrying Image API without streaming for final image data.", file=sys.stderr)
-    result = client.images.generate(**payload)
-    return response_images(result, output_format)
+class Plan(NamedTuple):
+    args: argparse.Namespace
+    payload: dict[str, Any]
+    outputs: list[Path]
+    output_format: str
+    model_source: str
+    env_file: Path | None
 
 
-def retry_edit_without_stream(
-    client: Any, request: dict[str, Any], output_format: str
-) -> list[str]:
-    print("Retrying Image API edit without streaming for final image data.", file=sys.stderr)
-    request = {key: value for key, value in request.items() if key not in {"stream", "partial_images"}}
-    result = client.images.edit(**request)
-    return response_images(result, output_format)
+def validate_overlay(image: str, markup: str) -> None:
+    from PIL import Image, ImageOps
+
+    with Image.open(image) as source, Image.open(markup) as overlay:
+        if overlay.format != "PNG":
+            raise ValueError("--markup requires a transparent PNG.")
+        if ImageOps.exif_transpose(source).size != ImageOps.exif_transpose(overlay).size:
+            raise ValueError("--markup must match the first image after orientation.")
+        if overlay.convert("RGBA").getchannel("A").getextrema()[0] != 0:
+            raise ValueError("--markup must have transparent pixels.")
+
+
+def prepare(args: argparse.Namespace) -> Plan:
+    args = argparse.Namespace(**vars(args))
+    env_file = find_env_file(Path.cwd())
+    config = parse_dotenv(env_file)
+    args.model, source = select_model(args, config)
+    prompt = read_prompt(args)
+    for key, low, high in (("n", 1, 10), ("partial_images", 0, 3), ("output_compression", 0, 100)):
+        value = getattr(args, key)
+        if value is not None and not low <= value <= high:
+            raise ValueError(f"--{key.replace('_', '-')} must be between {low} and {high}.")
+    args.output_format = normalize_output_format(args.output_format)
+    args.save_state = getattr(args, "save_state", False)
+    args.continue_edit = getattr(args, "continue_edit", False)
+    if args.save_state or args.continue_edit:
+        if (args.n != 1 or args.stream or args.partial_images is not None
+                or args.output_format not in ("png", "jpeg", "jpg", "webp")
+                or getattr(args, "markup", None) or getattr(args, "mask", None)
+                or len(getattr(args, "image", [])) > 2):
+            raise ValueError("Edit state requires one raster output, at most two inputs, "
+                             "and no streaming, previews, markup or mask.")
+        args.stream = False
+    if args.complexity not in (None, "low", "medium", "high"):
+        raise ValueError("Invalid --complexity.")
+    validate_format_args(args)
+    if args.output_format == "svg":
+        args.svg_model = args.svg_model or os.getenv("IMAGEGEN_SVG_MODEL") or config.get("IMAGEGEN_SVG_MODEL")
+        if args.svg_effort and (not args.svg_model or args.svg_effort not in SVG_EFFORTS):
+            raise ValueError("Provide the SVG author model and a supported --svg-effort.")
+    elif args.svg_model or args.svg_effort:
+        raise ValueError("--svg-model and --svg-effort require SVG output.")
+    if args.preview_dir and (not args.stream or not args.partial_images):
+        raise ValueError("--preview-dir requires streaming and at least one partial image.")
+    if args.preview_dir and any(p.exists() and not p.is_dir() for p in
+                                [Path(args.preview_dir), *Path(args.preview_dir).parents]):
+        raise ValueError("Invalid --preview-dir.")
+    outputs = build_output_paths(out=args.out, out_dir=args.out_dir, output_format=args.output_format,
+                                 n=args.n, prompt=args.prompt or prompt,
+                                 index=getattr(args, "batch_index", None))
+    if args.save_state:
+        check_outputs([state_path(outputs[0])], args.force)
+    if args.downscale_max_dim is not None:
+        if args.downscale_max_dim < 1 or args.output_format not in ("png", "jpeg", "webp"):
+            raise ValueError("--downscale-max-dim needs a positive size and a raster still.")
+        if not re.fullmatch(r"[-_.a-zA-Z0-9]+", args.downscale_suffix):
+            raise ValueError("Use a nonempty filename suffix such as -web.")
+        outputs += [p.with_name(p.stem + args.downscale_suffix + p.suffix) for p in outputs]
+    if args.preview_dir:
+        preview = Path(args.preview_dir).resolve()
+        if any(p.resolve() in (preview, *preview.parents) for p in outputs):
+            raise ValueError("Preview directory conflicts with an output file.")
+    if args.command == "edit":
+        if not 1 <= len(args.image) <= 16:
+            raise ValueError("Provide 1-16 input images.")
+        for item in [*args.image, args.mask, args.markup]:
+            if not item:
+                continue
+            path = Path(item)
+            if not path.is_file():
+                raise ValueError(f"Missing input image: {path}")
+            if not 0 < path.stat().st_size <= 50 * 1024 * 1024:
+                raise ValueError("Input images must be nonempty and at most 50 MiB.")
+            if args.output_format == "svg":
+                with path.open("rb") as file:
+                    header = file.read(12)
+                if not (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8"))
+                        or (header.startswith(b"RIFF") and header[8:] == b"WEBP")):
+                    raise ValueError("SVG edits require PNG, JPEG or WebP inputs.")
+            if any(dest.resolve() == path.resolve() for dest in outputs):
+                raise ValueError("Use a distinct output path to preserve the input.")
+        if args.markup and not args.dry_run:
+            validate_overlay(args.image[0], args.markup)
+    keys = ("model", "n", "size", "quality", "background", "output_format", "output_compression",
+            "moderation", "complexity", "frame_count", "frame_duration_ms", "input_fidelity")
+    payload = {k: getattr(args, k) for k in keys if getattr(args, k, None) is not None}
+    payload["prompt"] = prompt
+    if args.svg_model:
+        payload["svg"] = {"model": args.svg_model}
+        if args.svg_effort:
+            payload["svg"]["reasoning"] = {"effort": args.svg_effort}
+    return Plan(args, payload, outputs, args.output_format, source, env_file)
+
+
+def preview_writer(plan: Plan) -> Preview:
+    """Previews are optional, and a failed local write must not cause a paid retry."""
+    def save(output: int, sequence: int, image: str) -> None:
+        if not 0 <= output < plan.args.n or HTTP_URL_RE.match(image.strip()):
+            return
+        dest = plan.outputs[output]
+        try:
+            data = base64.b64decode(normalize_image_payload(image), validate=True)
+            fmt = next((f for f in ("png", "jpeg", "webp") if not image_validation_error(data, f)), None)
+            if fmt:
+                name = f"{dest.stem}-partial-{sequence + 1:02d}{output_extension(fmt)}"
+                path = Path(plan.args.preview_dir) / name
+                if all(path.resolve() != final.resolve() for final in plan.outputs):
+                    save_file(path, data, False)
+        except (OSError, ValueError) as exc:
+            warn(f"Skipped optional preview ({type(exc).__name__}).")
+    return save
 
 
 def create_client(api_key: str, base_url: str | None):
-    OpenAI = import_openai()
-    kwargs: dict[str, Any] = {"api_key": api_key}
-    if base_url:
-        kwargs["base_url"] = base_url
-    return OpenAI(**kwargs)
+    # Automatic SDK-level retries could multiply a billable image request.
+    return import_openai()(api_key=api_key, base_url=base_url, max_retries=0)
 
 
-def print_dry_run(payload: dict[str, Any], outputs: list[Path], env_file: Path | None) -> None:
-    preview = {
-        "env_file": str(env_file) if env_file else None,
-        "outputs": [str(path) for path in outputs],
-        **payload,
-    }
-    print(json.dumps(preview, ensure_ascii=False, indent=2))
+def show_models(args: argparse.Namespace) -> None:
+    model, source = select_model(args, parse_dotenv(find_env_file(Path.cwd())))
+    info = {"default_model": model, "model_source": source, "aliases": MODEL_ALIASES}
+    if args.remote:
+        key, url, _ = resolve_imagegen_config()
+        with create_client(key, url) as client:
+            info["remote_models"] = sorted({m.id for m in client.models.list().data if m.id})
+    print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
-def run_generate(args: argparse.Namespace) -> None:
-    prompt = read_prompt(args)
-    output_format = normalize_output_format(args.output_format)
-    args.output_format = output_format
-    outputs = build_output_paths(
-        out=args.out,
-        out_dir=args.out_dir,
-        output_format=output_format,
-        n=args.n,
-        prompt=prompt,
-    )
-    payload = common_payload(args, prompt)
+def send_request(client: Any, plan: Plan, stack: ExitStack, stream: bool) -> Any:
+    """Send standard fields through the SDK, including new fields on older SDKs."""
+    args = plan.args
+    payload = plan.payload.copy()
+    if stream:
+        payload.update(stream=True, partial_images=args.partial_images)
+    if args.command == "edit":
+        def opened(path: str):
+            return stack.enter_context(Path(path).open("rb"))
 
-    if args.dry_run:
-        env_file = find_env_file(Path.cwd())
-        print_dry_run(payload, outputs, env_file)
-        return
+        inputs = [opened(p) for p in args.image]
+        if args.markup:
+            # 2.40 does not extract markup as a file. Use the public multipart API.
+            from openai import Stream
 
-    api_key, base_url, _env_file = resolve_imagegen_config()
-    client = create_client(api_key, base_url)
-    started = time.time()
+            field = "image" if len(inputs) == 1 else "image[]"
+            files = [(field, (Path(f.name).name, f)) for f in inputs]
+            files.append(("markup", (Path(args.markup).name, opened(args.markup), "image/png")))
+            return client.post(
+                "/images/edits", body=payload, files=files, cast_to=dict[str, Any],
+                options={"headers": {"Content-Type": "multipart/form-data"}},
+                stream=stream, stream_cls=Stream[dict[str, Any]],
+            )
+        payload["image"] = inputs[0] if len(inputs) == 1 else inputs
+        if args.mask:
+            payload["mask"] = opened(args.mask)
+    extra = {key: payload.pop(key) for key in ("complexity", "frame_count", "frame_duration_ms",
+                                             "encrypted_edit_state", "svg")
+             if key in payload}
+    if extra:
+        payload["extra_body"] = extra
+    method = client.images.edit if args.command == "edit" else client.images.generate
+    return method(**payload)
+
+
+def request_images(client: Any, plan: Plan, label: str) -> tuple[list[str], str | None]:
+    args = plan.args
     if args.stream:
-        request = dict(payload, stream=True, partial_images=args.partial_images)
-        print("Calling Image API (streaming generation).", file=sys.stderr)
-        outcome = read_stream_outcome(
-            client.images.generate(**request),
-            label="[image]",
-            output_format=output_format,
-        )
-        images = outcome.images
-        if outcome.error is not None or not images_are_valid(images, output_format):
-            warn(
-                "Streamed image candidate was missing, interrupted, or invalid; "
-                "requesting the final image without streaming."
-            )
-            images = retry_generate_without_stream(client, payload, output_format)
-    else:
-        print("Calling Image API (generation).", file=sys.stderr)
-        result = client.images.generate(**payload)
-        images = response_images(result, output_format)
-    print(f"Generation completed in {time.time() - started:.1f}s.", file=sys.stderr)
-    write_images(images, outputs, force=args.force, output_format=output_format)
+        with ExitStack() as stack:
+            stream = send_request(client, plan, stack, True)
+            outcome = read_stream_outcome(stream, label=label, output_format=plan.output_format,
+                                          preview=preview_writer(plan) if args.preview_dir else None)
+        if (outcome.error is None and len(outcome.images) == args.n
+                and images_are_valid(outcome.images, plan.output_format)):
+            return outcome.images, None
+        if args.no_retry:
+            raise ValueError("Stream interrupted, incomplete or invalid. --no-retry prevented another request.")
+        warn(f"{label} unusable stream. Retrying once without streaming (may incur another charge).")
+    # Reopen every file at offset zero, including any mask or markup, on fallback.
+    with ExitStack() as stack:
+        result = send_request(client, plan, stack, False)
+        state = None
+        if args.save_state:
+            items = event_value(result, "data") or []
+            if len(items) == 1:
+                state = event_value(items[0], "encrypted_edit_state")
+        return response_images(result, plan.output_format), state
 
 
-def open_files(paths: list[Path]) -> list[Any]:
-    for path in paths:
-        if not path.exists():
-            die(f"Image file not found: {path}")
-    return [path.open("rb") for path in paths]
-
-
-def close_files(handles: Iterable[Any]) -> None:
-    for handle in handles:
-        try:
-            handle.close()
-        except Exception:
-            pass
-
-
-def rewind_files(handles: Iterable[Any]) -> None:
-    for handle in handles:
-        try:
-            handle.seek(0)
-        except Exception:
-            pass
-
-
-def run_edit(args: argparse.Namespace) -> None:
-    prompt = read_prompt(args)
-    output_format = normalize_output_format(args.output_format)
-    args.output_format = output_format
-    image_paths = [Path(raw) for raw in args.image]
-    outputs = build_output_paths(
-        out=args.out,
-        out_dir=args.out_dir,
-        output_format=output_format,
-        n=args.n,
-        prompt=prompt,
-    )
-    payload = common_payload(args, prompt)
-    if args.input_fidelity:
-        payload["input_fidelity"] = args.input_fidelity
-
-    mask_path = Path(args.mask) if args.mask else None
-    if mask_path and not mask_path.exists():
-        die(f"Mask file not found: {mask_path}")
-
+def execute(plan: Plan) -> None:
+    args = plan.args
+    check_outputs(plan.outputs, args.force)
+    if args.continue_edit:
+        if not state_path(Path(args.image[0])).is_file():
+            raise ValueError("No edit state found for the first image.")
     if args.dry_run:
-        env_file = find_env_file(Path.cwd())
-        preview = dict(payload)
-        preview["image"] = [str(path) for path in image_paths]
-        if mask_path:
-            preview["mask"] = str(mask_path)
-        print_dry_run(preview, outputs, env_file)
+        summary = {
+            "env_file": str(plan.env_file) if plan.env_file else None,
+            "outputs": [str(path) for path in plan.outputs],
+            "model_source": plan.model_source,
+            "stream": args.stream,
+            **plan.payload,
+        }
+        if args.save_state or args.continue_edit:
+            summary.update(save_state=args.save_state, continue_edit=args.continue_edit)
+        if args.stream:
+            summary.update(partial_images=args.partial_images, retry_without_stream=not args.no_retry)
+        for key in ("image", "mask", "markup", "preview_dir", "downscale_max_dim"):
+            if getattr(args, key, None) is not None:
+                summary[key] = getattr(args, key)
+        print(json.dumps(summary, ensure_ascii=False, indent=None if hasattr(args, "batch_index") else 2))
         return
 
-    api_key, base_url, _env_file = resolve_imagegen_config()
-    client = create_client(api_key, base_url)
-    handles = open_files(image_paths)
-    mask_handle = None
-    try:
-        request = dict(payload)
-        request["image"] = handles if len(handles) > 1 else handles[0]
-        if mask_path:
-            mask_handle = mask_path.open("rb")
-            request["mask"] = mask_handle
-        started = time.time()
-        if args.stream:
-            request["stream"] = True
-            request["partial_images"] = args.partial_images
-            print("Calling Image API (streaming edit).", file=sys.stderr)
-            outcome = read_stream_outcome(
-                client.images.edit(**request),
-                label="[edit]",
-                output_format=output_format,
-            )
-            images = outcome.images
-            if outcome.error is not None or not images_are_valid(images, output_format):
-                warn(
-                    "Streamed edit candidate was missing, interrupted, or invalid; "
-                    "requesting the final image without streaming."
-                )
-                rewind_files(handles)
-                if mask_handle:
-                    rewind_files([mask_handle])
-                images = retry_edit_without_stream(client, request, output_format)
+    key, url, _ = resolve_imagegen_config()
+    if args.continue_edit:
+        state = load_state(Path(args.image[0]), url or "")
+        plan = plan._replace(payload=dict(plan.payload, encrypted_edit_state=state))
+    label = f"[job {args.batch_index}]" if hasattr(args, "batch_index") else f"[{args.command}]"
+    mode = "stream" if args.stream else "non-stream"
+    print(f"{label} model={args.model} ({plan.model_source}, {mode})", file=sys.stderr, flush=True)
+    start = time.monotonic()
+    with ExitStack() as stack:
+        client = create_client(key, url)
+        if callable(getattr(client, "close", None)):
+            stack.callback(client.close)
+        images, state = request_images(client, plan, label)
+    if len(images) != args.n:
+        raise ValueError(f"Expected {args.n} valid images, received {len(images)}.")
+    write_images(images, plan.outputs[:args.n], force=args.force, output_format=plan.output_format,
+                 downscale=args.downscale_max_dim, copies=plan.outputs[args.n:])
+    if args.save_state:
+        if isinstance(state, str) and state:
+            save_state(plan.outputs[0], url or "", state, args.force)
         else:
-            print("Calling Image API (edit).", file=sys.stderr)
-            result = client.images.edit(**request)
-            images = response_images(result, output_format)
-        print(f"Edit completed in {time.time() - started:.1f}s.", file=sys.stderr)
-        write_images(images, outputs, force=args.force, output_format=output_format)
-    finally:
-        close_files(handles)
-        if mask_handle:
-            mask_handle.close()
-
-
-def read_jobs_jsonl(path: str) -> list[dict[str, Any]]:
-    jobs: list[dict[str, Any]] = []
-    input_path = Path(path)
-    if not input_path.exists():
-        die(f"Batch input not found: {input_path}")
-    for line_no, raw in enumerate(input_path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            job = json.loads(line)
-        except json.JSONDecodeError as exc:
-            die(f"Invalid JSONL at line {line_no}: {exc}")
-        if "prompt" not in job:
-            die(f"Batch job line {line_no} is missing prompt.")
-        jobs.append(job)
-    if not jobs:
-        die("Batch input is empty.")
-    return jobs
-
-
-def run_generate_batch(args: argparse.Namespace) -> None:
-    jobs = read_jobs_jsonl(args.input)
-    failures = 0
-    for index, job in enumerate(jobs, start=1):
-        prompt = str(job["prompt"]).strip()
-        merged = argparse.Namespace(**vars(args))
-        merged.prompt = prompt
-        merged.prompt_file = None
-        for key in (
-            "model",
-            "n",
-            "size",
-            "quality",
-            "background",
-            "output_format",
-            "output_compression",
-            "moderation",
-            "partial_images",
-            "stream",
-            "out",
-            "out_dir",
-        ):
-            if key in job:
-                setattr(merged, key, job[key])
-        if not getattr(merged, "out", None):
-            merged.out = DEFAULT_OUTPUT_PATH
-        if job.get("out"):
-            merged.out = str(job["out"])
-            merged.out_dir = None
-        elif args.out_dir:
-            output_format = normalize_output_format(getattr(merged, "output_format", None))
-            merged.out = str(Path(args.out_dir) / f"{index:03d}-{slugify(prompt)}.{output_format}")
-            merged.out_dir = None
-        else:
-            output_format = normalize_output_format(getattr(merged, "output_format", None))
-            merged.out = str(
-                Path(DEFAULT_OUTPUT_PATH).parent
-                / f"{index:03d}-{slugify(prompt)}.{output_format}"
-            )
-            merged.out_dir = None
-
-        try:
-            print(f"[job {index}/{len(jobs)}] starting", file=sys.stderr)
-            run_generate(merged)
-        except Exception as exc:
-            failures += 1
-            print(f"[job {index}/{len(jobs)}] failed: {exc}", file=sys.stderr)
-            if args.fail_fast:
-                raise
-    if failures:
-        raise SystemExit(1)
-
-
-def validate_args(args: argparse.Namespace) -> None:
-    if args.n < 1 or args.n > 10:
-        die("--n must be between 1 and 10.")
-    if args.partial_images < 0 or args.partial_images > 3:
-        die("--partial-images must be between 0 and 3.")
-    if args.output_compression is not None and not (0 <= args.output_compression <= 100):
-        die("--output-compression must be between 0 and 100.")
-
-
-def add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--prompt")
-    parser.add_argument("--prompt-file")
-    parser.add_argument("--n", type=int, default=1)
-    parser.add_argument("--size", default=DEFAULT_SIZE)
-    parser.add_argument("--quality", default=DEFAULT_QUALITY)
-    parser.add_argument("--background")
-    parser.add_argument("--output-format", default=DEFAULT_OUTPUT_FORMAT)
-    parser.add_argument("--output-compression", type=int)
-    parser.add_argument("--moderation")
-    parser.add_argument("--stream", dest="stream", action="store_true")
-    parser.add_argument("--no-stream", dest="stream", action="store_false")
-    parser.add_argument("--partial-images", type=int, default=1)
-    parser.add_argument("--out", default=DEFAULT_OUTPUT_PATH)
-    parser.add_argument("--out-dir")
-    parser.add_argument("--force", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.set_defaults(stream=True)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Streamed image generation helper for Codex project assets."
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    generate = subparsers.add_parser("generate", help="Create a new image")
-    add_common_args(generate)
-    generate.set_defaults(func=run_generate)
-
-    edit = subparsers.add_parser("edit", help="Edit image input(s)")
-    add_common_args(edit)
-    edit.add_argument("--image", action="append", required=True)
-    edit.add_argument("--mask")
-    edit.add_argument("--input-fidelity")
-    edit.set_defaults(func=run_edit)
-
-    batch = subparsers.add_parser("generate-batch", help="Generate prompts from JSONL")
-    add_common_args(batch)
-    batch.add_argument("--input", required=True)
-    batch.add_argument("--fail-fast", action="store_true")
-    batch.set_defaults(func=run_generate_batch)
-
-    return parser
+            warn("No edit state returned. Image saved, start a new edit from it.")
+    print(f"{label} finished in {time.monotonic() - start:.1f}s.", file=sys.stderr)
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-    validate_args(args)
-    args.func(args)
+    args = build_parser().parse_args()
+    try:
+        if args.command == "models":
+            show_models(args)
+        elif args.command == "generate-batch":
+            run_batch(args, prepare=prepare, execute=execute, validate_file=validate_file)
+        else:
+            execute(prepare(args))
+    except (ValueError, OSError) as exc:
+        die(str(exc))
+    except Exception as exc:
+        die(api_error_hint(exc))
     return 0
 
 
 if __name__ == "__main__":
+    # Windows may pick a legacy code page when stdout is a pipe or file.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     raise SystemExit(main())

@@ -13,6 +13,8 @@ from pathlib import Path
 
 
 ENV_FILES = (".agentonlyenv", ".imagegen.env", ".env.imagegen")
+OPENAI_MIN = "2.40.0"
+PILLOW_MIN = "10.4.0"
 
 
 def die(message: str, code: int = 1) -> None:
@@ -29,9 +31,9 @@ def codex_home() -> Path:
 
 
 def normalize_base_url(value: str | None) -> str | None:
-    if not value:
+    trimmed = (value or "").strip().rstrip("/")
+    if not trimmed:
         return None
-    trimmed = value.strip().rstrip("/")
     if trimmed.endswith("/v1"):
         return trimmed
     return f"{trimmed}/v1"
@@ -42,7 +44,7 @@ def find_project_env_file(start: Path) -> Path | None:
     while True:
         for name in ENV_FILES:
             candidate = directory / name
-            if candidate.exists():
+            if candidate.is_file():
                 return candidate
         if directory.parent == directory:
             return None
@@ -54,7 +56,7 @@ def parse_dotenv(path: Path | None) -> dict[str, str]:
         return {}
 
     values: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -91,8 +93,26 @@ def auth_api_key(home: Path) -> str | None:
         auth = json.loads(auth_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return None
-    value = auth.get("OPENAI_API_KEY")
+    value = auth.get("OPENAI_API_KEY") if isinstance(auth, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+def resolve_credentials() -> tuple[str, str]:
+    project_env = parse_dotenv(find_project_env_file(Path.cwd()))
+    api_key = os.getenv("IMAGEGEN_OPENAI_API_KEY") or project_env.get("IMAGEGEN_OPENAI_API_KEY")
+    base_url = os.getenv("IMAGEGEN_OPENAI_BASE_URL") or project_env.get("IMAGEGEN_OPENAI_BASE_URL")
+    # Never send a Codex key to a separately configured image endpoint or vice versa.
+    if not api_key and not base_url:
+        home = codex_home()
+        api_key = auth_api_key(home)
+        base_url = config_base_url(home)
+    base_url = normalize_base_url(base_url)
+    if not api_key or not api_key.strip() or not base_url:
+        die(
+            "Set both IMAGEGEN_OPENAI_API_KEY and IMAGEGEN_OPENAI_BASE_URL. "
+            "Codex credentials are only used as a pair when neither is configured."
+        )
+    return api_key.strip(), base_url
 
 
 def has_flag(args: list[str], name: str) -> bool:
@@ -123,34 +143,43 @@ def managed_python() -> Path:
     return python
 
 
-def can_import_openai(python: Path) -> bool:
-    check = (
-        "import importlib.util, sys; "
-        "sys.exit(0 if importlib.util.find_spec('openai') else 1)"
+def meets_minimum(installed: str, minimum: str) -> bool:
+    """Compare normalized SDK/Pillow releases without requiring packaging on the host."""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(.*)", installed)
+    if not match:
+        return False
+    release = tuple(map(int, match.groups()[:3]))
+    required = tuple(map(int, minimum.split(".")))
+    suffix = match.group(4)
+    return release > required or (
+        release == required and (not suffix or suffix.startswith((".post", "+")))
     )
-    return subprocess.run(
-        [str(python), "-c", check],
+
+
+def dependency_ready(python: Path, package: str, minimum: str) -> bool:
+    # Check metadata in the managed interpreter, never the invoking project's Python.
+    probe = "from importlib.metadata import version; import sys; print(version(sys.argv[1]))"
+    result = subprocess.run(
+        [str(python), "-I", "-c", probe, package],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return result.returncode == 0 and meets_minimum(result.stdout.strip(), minimum)
+
+
+def ensure_dependency(python: Path, package: str, minimum: str) -> None:
+    if dependency_ready(python, package, minimum):
+        return
+    requirement = f"{package}>={minimum}"
+    print(f"Installing zven-imagegen dependency {requirement}...", file=sys.stderr)
+    result = subprocess.run(
+        [str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check", requirement],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
-
-
-def ensure_openai(python: Path) -> None:
-    if can_import_openai(python):
-        return
-    print("Installing zven-imagegen dependency: openai>=2.0.0...", file=sys.stderr)
-    subprocess.run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "openai>=2.0.0",
-        ],
-        check=True,
     )
+    if result.returncode or not dependency_ready(python, package, minimum):
+        die(f"Could not install {requirement} in the skill's .venv. Check pip and network access.")
 
 
 def run_helper(python: Path, helper: Path, args: list[str], env: dict[str, str] | None = None) -> int:
@@ -165,29 +194,26 @@ def main(argv: list[str]) -> int:
     if not helper.exists():
         die("No image generation helper found next to this wrapper.")
 
-    if has_flag(argv, "--dry-run"):
+    if (
+        not argv
+        or "-h" in argv
+        or "--help" in argv
+        or "--dry-run" in argv
+        or (argv[0] == "models" and "--remote" not in argv)
+    ):
         return run_helper(Path(sys.executable), helper, argv)
 
-    project_env = parse_dotenv(find_project_env_file(Path.cwd()))
-    home = codex_home()
-    api_key = (
-        os.environ.get("IMAGEGEN_OPENAI_API_KEY")
-        or project_env.get("IMAGEGEN_OPENAI_API_KEY")
-        or auth_api_key(home)
-    )
-    base_url = normalize_base_url(
-        os.environ.get("IMAGEGEN_OPENAI_BASE_URL")
-        or project_env.get("IMAGEGEN_OPENAI_BASE_URL")
-        or config_base_url(home)
-    )
-
-    if not api_key:
-        die("No image API key found. Set IMAGEGEN_OPENAI_API_KEY, or provide OPENAI_API_KEY in Codex auth.json.")
-    if not base_url:
-        die("No image base URL found. Set IMAGEGEN_OPENAI_BASE_URL, or configure base_url in Codex config.toml.")
-
-    python = managed_python()
-    ensure_openai(python)
+    try:
+        api_key, base_url = resolve_credentials()
+    except (OSError, UnicodeError):
+        die("Cannot read the image configuration. Check file permissions and UTF-8 encoding.")
+    try:
+        python = managed_python()
+        ensure_dependency(python, "openai", OPENAI_MIN)
+        if has_flag(argv, "--markup") or has_flag(argv, "--downscale-max-dim"):
+            ensure_dependency(python, "Pillow", PILLOW_MIN)
+    except (OSError, subprocess.CalledProcessError):
+        die("Could not prepare the skill's .venv. Check write access and IMAGEGEN_PYTHON.")
     return run_helper(
         python,
         helper,

@@ -1,15 +1,18 @@
 [project]
 name = "zven-imagegen"
-version = "0.1.0"
+version = "0.2.0"
 description = "Codex skill for streamed image generation through dedicated OpenAI-compatible endpoints."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
-  "openai>=2.0.0",
+  "openai>=2.40.0",
 ]
 
 [project.optional-dependencies]
+images = [
+  "Pillow>=10.4.0",
+]
 test = [
   "pytest>=8.0.0",
 ]
